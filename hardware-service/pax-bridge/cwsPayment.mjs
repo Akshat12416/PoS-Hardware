@@ -18,6 +18,32 @@ function formatAmount(amount) {
   return n.toFixed(2);
 }
 
+function hostMoney(amount, currency = "USD") {
+  return {
+    value: Math.round(Number(formatAmount(amount)) * 100),
+    currencyCode: currency
+  };
+}
+
+function dollarsFromHostMoney(money) {
+  if (money == null || money === "") return null;
+  if (typeof money === "number") return Number.isFinite(money) ? money : null;
+  if (typeof money === "string") {
+    const parsed = Number(money);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  const value = Number(money.value);
+  if (!Number.isFinite(value)) return null;
+  return Number.isInteger(value) ? value / 100 : value;
+}
+
+function signatureWasCaptured(txData) {
+  const bitmap = txData.signatureBitmap;
+  if (!bitmap) return false;
+  if (typeof bitmap === "string") return bitmap.trim().length > 0;
+  return Boolean(bitmap.data);
+}
+
 function readConvergeCredentials() {
   return {
     merchantId:
@@ -78,8 +104,15 @@ function normalizeTransactionResult(txData) {
       null,
     authCode: txData.authCode || txData.authorizationCode || null,
     amount: txData.amount || txData.transAmount || null,
+    authorizedAmount: dollarsFromHostMoney(
+      txData.amountAuthorized || txData.amount || txData.transAmount
+    ),
     cardBrand: txData.cardBrand || txData.cardScheme || txData.cardType || null,
     last4: txData.maskedPan || txData.last4 || null,
+    cardEntryType: txData.cardEntryType || null,
+    signatureCaptured: signatureWasCaptured(txData),
+    cardholderName:
+      [txData.firstName, txData.lastName].filter(Boolean).join(" ") || null,
     raw: txData
   };
 }
@@ -319,10 +352,7 @@ export class CwsPaymentService {
       paymentGatewayId,
       transactionType: "SALE",
       tenderType: "CARD",
-      baseTransactionAmount: {
-        value: Math.round(Number(formatAmount(amount)) * 100),
-        currencyCode: currency
-      },
+      baseTransactionAmount: hostMoney(amount, currency),
       invoiceNumber: orderId || requestId,
       // Required by Elavon / card brands for CSDK certification
       partialApprovalAllowed: "Y"
@@ -366,8 +396,12 @@ export class CwsPaymentService {
       transactionId: tx.transactionId,
       authCode: tx.authCode,
       amount: Number(amount),
+      authorizedAmount: tx.authorizedAmount,
       currency,
       orderId: orderId || null,
+      cardEntryType: tx.cardEntryType,
+      signatureCaptured: tx.signatureCaptured,
+      cardholderName: tx.cardholderName,
       chanId,
       paymentGatewayId,
       paxResult: tx.raw,
@@ -406,7 +440,7 @@ export class CwsPaymentService {
     return { success: true, cancelled: true, cws: response };
   }
 
-  async voidTransaction({ ref_num, amount }) {
+  async voidTransaction({ ref_num, amount, currency = "USD" }) {
     const paymentGatewayId = await this.ensureGateway();
     const parameters = {
       paymentGatewayId,
@@ -414,7 +448,7 @@ export class CwsPaymentService {
       tenderType: "CARD",
       originalTransId: ref_num
     };
-    if (amount != null) parameters.amount = formatAmount(amount);
+    if (amount != null) parameters.baseTransactionAmount = hostMoney(amount, currency);
 
     const requestId = newRequestId("void");
     const startResponse = await this.client.send(
@@ -446,7 +480,7 @@ export class CwsPaymentService {
     return { success: true, ...tx, cws: finalResponse };
   }
 
-  async refundTransaction({ amount, ref_num }) {
+  async refundTransaction({ amount, ref_num, currency = "USD" }) {
     const paymentGatewayId = await this.ensureGateway();
 
     if (ref_num) {
@@ -457,8 +491,9 @@ export class CwsPaymentService {
           requestId: newRequestId("linked-refund"),
           parameters: {
             paymentGatewayId,
+            tenderType: "CARD",
             originalTransId: ref_num,
-            amount: formatAmount(amount)
+            baseTransactionAmount: hostMoney(amount, currency)
           }
         })
       );
@@ -481,7 +516,8 @@ export class CwsPaymentService {
         parameters: {
           paymentGatewayId,
           transactionType: "REFUND",
-          amount: formatAmount(amount)
+          tenderType: "CARD",
+          baseTransactionAmount: hostMoney(amount, currency)
         }
       })
     );
