@@ -17,12 +17,14 @@ import { URL, fileURLToPath } from "url";
 import path from "path";
 import dotenv from "dotenv";
 import { CwsPaymentService } from "./cwsPayment.mjs";
+import { installCwsDebug, handleDebugRoute } from "./cwsDebug.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.join(__dirname, "..", ".env") });
 
 const PORT = Number(process.env.PAX_BRIDGE_PORT || process.env.PORT || 7001);
 const cws = new CwsPaymentService();
+installCwsDebug(cws.client);
 
 function sendJson(res, status, body) {
   const payload = JSON.stringify(body);
@@ -54,21 +56,28 @@ function readJsonBody(req) {
   });
 }
 
+const STATUS_BY_CODE = {
+  CWS_VENDOR_ID_REQUIRED: 503,
+  CWS_CONVERGE_CREDENTIALS_MISSING: 503,
+  PAX_DECLINED: 402,
+  CWS_TRANSACTION_FAILED: 402,
+  CWS_CARD_READ_ERROR: 402,
+  CWS_NOT_PERMITTED: 403,
+  CWS_BUSY: 409,
+  CWS_CANCELLED: 409,
+  CWS_NOTHING_RUNNING: 409,
+  CWS_TIMEOUT: 504
+};
+
 function mapError(err) {
   const code = err.code || "CWS_ERROR";
-  const status =
-    code === "CWS_VENDOR_ID_REQUIRED" ||
-    code === "CWS_CONVERGE_CREDENTIALS_MISSING"
-      ? 503
-      : code === "PAX_DECLINED" || code === "CWS_TRANSACTION_FAILED"
-        ? 402
-        : 502;
   return {
-    status,
+    status: STATUS_BY_CODE[code] || 502,
     body: {
       success: false,
       code,
       message: err.message,
+      hint: err.hint || undefined,
       paxResult: err.paxResult || undefined,
       response: err.response || undefined
     }
@@ -171,7 +180,8 @@ const server = http.createServer(async (req, res) => {
       try {
         const result = await cws.voidTransaction({
           ref_num: body.ref_num,
-          amount: body.amount
+          amount: body.amount,
+          currency: body.currency || "USD"
         });
         return sendJson(res, 200, result);
       } catch (err) {
@@ -192,13 +202,38 @@ const server = http.createServer(async (req, res) => {
       try {
         const result = await cws.refundTransaction({
           amount,
-          ref_num: body.ref_num || null
+          ref_num: body.ref_num || null,
+          currency: body.currency || "USD",
+          cardType: body.card_type || body.cardType || null,
+          method: body.method || null
         });
         return sendJson(res, 200, result);
       } catch (err) {
         const mapped = mapError(err);
         return sendJson(res, mapped.status, mapped.body);
       }
+    }
+
+    if (req.method === "POST" && pathname === "/payment/continue") {
+      const body = await readJsonBody(req);
+      const fields = body.fields && typeof body.fields === "object" ? body.fields : null;
+      if (!fields || Object.keys(fields).length === 0) {
+        return sendJson(res, 400, {
+          success: false,
+          message: 'fields is required, e.g. {"fields":{"EmvApplicationIdSelected":"A0000000031010"}}'
+        });
+      }
+      try {
+        const response = await cws.continueTransaction(fields);
+        return sendJson(res, 200, { success: true, sent: fields, cws: response });
+      } catch (err) {
+        const mapped = mapError(err);
+        return sendJson(res, mapped.status, mapped.body);
+      }
+    }
+
+    if (await handleDebugRoute(req, res, { cws, sendJson, readJsonBody, mapError })) {
+      return;
     }
   } catch {
     return sendJson(res, 400, { success: false, message: "Invalid JSON body" });

@@ -22,7 +22,12 @@ function paymentHttpStatus(err) {
     return 503;
   }
   if (err.code === "PAX_INVALID_INPUT") return 400;
-  if (err.code === "PAX_DECLINED") return 402;
+  if (err.code === "PAX_DECLINED" || err.code === "CWS_CARD_READ_ERROR") return 402;
+  if (err.code === "CWS_NOT_PERMITTED") return 403;
+  if (err.code === "CWS_BUSY" || err.code === "CWS_CANCELLED" || err.code === "CWS_NOTHING_RUNNING") {
+    return 409;
+  }
+  if (err.code === "CWS_TIMEOUT") return 504;
   if (typeof err.response?.status === "number") return err.response.status;
   return 502;
 }
@@ -119,6 +124,7 @@ router.post("/initiate", async (req, res) => {
       message: err.response?.data?.message || err.message || "PAX initiate failed",
       code: err.code || err.response?.data?.code || undefined,
       responseCode: err.responseCode || err.paxResult?.responseCode || undefined,
+      hint: err.hint || err.response?.data?.hint,
       paxResult: err.paxResult || undefined,
       error: err.response?.data || undefined
     });
@@ -169,6 +175,7 @@ router.post("/void", async (req, res) => {
       success: false,
       message: err.message,
       code: err.code || "PAX_ERROR",
+      hint: err.hint || err.response?.data?.hint,
       responseCode: err.responseCode,
       paxResult: err.paxResult
     });
@@ -180,7 +187,7 @@ router.post("/void", async (req, res) => {
  * Refund (return) a transaction
  */
 router.post("/refund", async (req, res) => {
-  const { amount, ref_num } = req.body || {};
+  const { amount, ref_num, card_type } = req.body || {};
   const parsedAmount = Number(amount);
 
   if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
@@ -191,7 +198,7 @@ router.post("/refund", async (req, res) => {
   }
 
   try {
-    const result = await refundPaxPayment({ amount: parsedAmount, ref_num });
+    const result = await refundPaxPayment({ amount: parsedAmount, ref_num, card_type });
     res.json({ success: true, ...result });
   } catch (err) {
     const status = paymentHttpStatus(err);
@@ -199,6 +206,7 @@ router.post("/refund", async (req, res) => {
       success: false,
       message: err.message,
       code: err.code || "PAX_ERROR",
+      hint: err.hint || err.response?.data?.hint,
       responseCode: err.responseCode,
       paxResult: err.paxResult
     });

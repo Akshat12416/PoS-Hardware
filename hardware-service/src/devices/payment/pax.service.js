@@ -226,6 +226,7 @@ export async function voidPaxPayment({ ref_num, amount }) {
     e.code = err.code || "PAX_VOID_FAILED";
     e.responseCode = err.responseCode;
     e.paxResult = err.paxResult;
+    e.hint = err.response?.data?.hint;
     e.response = err.response;
     throw e;
   }
@@ -233,9 +234,10 @@ export async function voidPaxPayment({ ref_num, amount }) {
 
 /**
  * POST /api/payment/refund
- * @param {{ amount: number, ref_num?: string }} params
+ * With ref_num: linked refund of a settled sale. Without: the reader asks for a card.
+ * @param {{ amount: number, ref_num?: string, card_type?: string }} params
  */
-export async function refundPaxPayment({ amount, ref_num }) {
+export async function refundPaxPayment({ amount, ref_num, card_type }) {
   if (isDemoMode()) return demoRefund({ amount, ref_num });
   ensurePaxEnabled();
 
@@ -245,6 +247,7 @@ export async function refundPaxPayment({ amount, ref_num }) {
       body: {
         amount,
         ref_num,
+        card_type,
         terminalId: config.pax_terminal_id || null,
         elavon: getPaxElavonConnectionPayload()
       }
@@ -254,6 +257,7 @@ export async function refundPaxPayment({ amount, ref_num }) {
     e.code = err.code || "PAX_REFUND_FAILED";
     e.responseCode = err.responseCode;
     e.paxResult = err.paxResult;
+    e.hint = err.response?.data?.hint;
     e.response = err.response;
     throw e;
   }

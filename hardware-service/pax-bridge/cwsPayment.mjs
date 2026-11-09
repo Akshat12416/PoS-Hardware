@@ -90,11 +90,19 @@ function normalizeTransactionResult(txData) {
 
   const result = String(txData.result || txData.status || "").toUpperCase();
   const approved = result === "APPROVED" || result === "SUCCESS";
+  const errors = Array.isArray(txData.errors) ? txData.errors.filter(Boolean) : [];
 
   return {
     status: result.toLowerCase() || "unknown",
     approved,
-    message: txData.responseMessage || txData.result || txData.message || result,
+    message:
+      (!approved && errors.length ? errors.join("; ") : null) ||
+      txData.responseMessage ||
+      txData.resultMessage ||
+      txData.result ||
+      txData.message ||
+      result,
+    errors,
     transactionId:
       txData.transactionId ||
       txData.id ||
@@ -108,12 +116,97 @@ function normalizeTransactionResult(txData) {
       txData.amountAuthorized || txData.amount || txData.transAmount
     ),
     cardBrand: txData.cardBrand || txData.cardScheme || txData.cardType || null,
+    cardType: txData.cardType || null,
     last4: txData.maskedPan || txData.last4 || null,
     cardEntryType: txData.cardEntryType || null,
+    isFallback: txData.isFallback === true || txData.isFallback === "true",
+    cvm: txData.iccCvmr || null,
+    emvAid: txData.iccAid || null,
+    emvAppName: txData.iccAppName ? String(txData.iccAppName).trim() : null,
     signatureCaptured: signatureWasCaptured(txData),
     cardholderName:
       [txData.firstName, txData.lastName].filter(Boolean).join(" ") || null,
     raw: txData
+  };
+}
+
+const FAILURE_RULES = [
+  {
+    match: /backend in progress/i,
+    code: "CWS_BUSY",
+    hint: "Elavon is still finishing the previous transaction. Wait 30 seconds, then try once."
+  },
+  {
+    match: /notpermitted|invalidtransactionforaccount|not permitted/i,
+    code: "CWS_NOT_PERMITTED",
+    hint: "This demo user is not allowed to void or refund. Ask the processor to enable VOID and REFUND for apiuser676469. Same-day sales need VOID; a settled sale needs a linked refund instead."
+  },
+  {
+    match: /transactioncanceled|transactioncancelled/i,
+    code: "CWS_CANCELLED",
+    hint: "Cancelled on the reader or by the POS. Nothing was charged."
+  },
+  {
+    match: /invalidtrackdata|carddatainvalid|track data/i,
+    code: "CWS_CARD_READ_ERROR",
+    hint: "The reader could not read the card. Try the same card once more, then move on."
+  },
+  {
+    match: /not in progress/i,
+    code: "CWS_NOTHING_RUNNING",
+    hint: "There is no transaction running on the reader."
+  }
+];
+
+function classifyFailure(tx, fallbackCode) {
+  if (tx.status === "declined") {
+    return { code: "PAX_DECLINED", hint: "The host declined this card. That can be the expected result for a test card." };
+  }
+  const text = [...(tx.errors || []), tx.raw?.resultMessage, tx.message]
+    .filter(Boolean)
+    .join(" | ");
+  const rule = FAILURE_RULES.find((r) => r.match.test(text));
+  return rule ? { code: rule.code, hint: rule.hint } : { code: fallbackCode, hint: null };
+}
+
+function transactionError(tx, fallbackCode, defaultMessage) {
+  const { code, hint } = classifyFailure(tx, fallbackCode);
+  const err = new Error(tx.message || defaultMessage);
+  err.code = code;
+  err.hint = hint;
+  err.paxResult = tx.raw;
+  return err;
+}
+
+function chanIdFrom(response) {
+  return commandBlock(response)?.chanId || response?.data?.chanId || null;
+}
+
+function pickEmvApplication(list) {
+  const mode = String(process.env.CWS_EMV_APP_SELECTION || "first").toLowerCase();
+  if (mode === "manual" || !Array.isArray(list) || list.length === 0) return null;
+  if (mode === "debit") {
+    return list.find((app) => /debit/i.test(String(app.name || ""))) || list[0];
+  }
+  return list[0];
+}
+
+function summarizeSearchTransaction(t) {
+  return {
+    id: t.id || null,
+    transactionType: t.transactionType || null,
+    resultMessage: t.resultMessage || null,
+    date: t.date || null,
+    amount: dollarsFromHostMoney(t.amount),
+    amountRefunded: dollarsFromHostMoney(t.amountRefunded),
+    voidable: t.voidable || null,
+    cardScheme: t.cardScheme || null,
+    cardType: t.cardType || null,
+    cardEntryType: t.cardEntryType || null,
+    maskedPan: t.maskedPan || null,
+    authCode: t.authCode || null,
+    emvAid: t.iccAid || null,
+    cvm: t.iccCvmr || null
   };
 }
 
@@ -141,8 +234,35 @@ export class CwsPaymentService {
     this.paymentGatewayId = null;
     this.gatewayError = null;
     this.activeChanId = null;
+    this.activeLabel = null;
+    this.pendingInput = null;
     this.lastTransaction = null;
+    this.history = [];
     this.readerConfigured = false;
+  }
+
+  recordResult(kind, tx, extra = {}) {
+    const entry = {
+      at: new Date().toISOString(),
+      kind,
+      approved: Boolean(tx?.approved),
+      status: tx?.status || null,
+      code: extra.code || null,
+      message: tx?.message || null,
+      transactionId: tx?.transactionId || null,
+      authCode: tx?.authCode || null,
+      cardBrand: tx?.cardBrand || null,
+      cardType: tx?.cardType || null,
+      cardEntryType: tx?.cardEntryType || null,
+      isFallback: Boolean(tx?.isFallback),
+      cvm: tx?.cvm || null,
+      emvAid: tx?.emvAid || null,
+      last4: tx?.last4 || null,
+      ...extra
+    };
+    this.history.push(entry);
+    if (this.history.length > 100) this.history.shift();
+    return entry;
   }
 
   vendorIdConfigured() {
@@ -337,57 +457,174 @@ export class CwsPaymentService {
     return last;
   }
 
-  extractChanId(response) {
-    const chanId = commandBlock(response)?.chanId || response?.data?.chanId || null;
-    if (chanId) this.activeChanId = chanId;
-    return chanId;
+  busyError() {
+    const err = new Error(
+      `A ${this.activeLabel || "transaction"} is already running on the reader`
+    );
+    err.code = "CWS_BUSY";
+    err.hint = "Finish it on the reader or call POST /payment/cancel, then try again.";
+    return err;
+  }
+
+  /**
+   * Sends one transaction command, then polls getPaymentTransactionStatus by
+   * chanId. The start command must never be re-sent: CWS treats a repeat as a
+   * second transaction and answers "BackEnd in progress".
+   */
+  async runGatewayTransaction({ label, method = "startPaymentTransaction", parameters }) {
+    if (this.activeChanId) throw this.busyError();
+
+    this.activeLabel = label;
+    this.pendingInput = null;
+    let chanId = null;
+    try {
+      const startResponse = await this.client.send(
+        this.client.buildCommand({
+          method,
+          targetType: "paymentGatewayConverge",
+          requestId: newRequestId(label),
+          parameters
+        })
+      );
+      chanId = chanIdFrom(startResponse);
+      if (isCommandCompleted(startResponse)) {
+        return { response: startResponse, chanId };
+      }
+      if (!chanId) {
+        const err = new Error(`CWS did not return a chanId for ${label}`);
+        err.code = "CWS_NO_CHANNEL";
+        err.cwsResponse = startResponse;
+        throw err;
+      }
+      this.activeChanId = chanId;
+      const response = await this.pollUntilComplete({
+        paymentGatewayId: parameters.paymentGatewayId,
+        chanId,
+        label
+      });
+      return { response, chanId };
+    } finally {
+      this.activeChanId = null;
+      this.activeLabel = null;
+      this.pendingInput = null;
+    }
+  }
+
+  async pollUntilComplete({ paymentGatewayId, chanId, label }) {
+    const timeoutMs = this.client.transactionTimeoutMs;
+    const deadline = Date.now() + timeoutMs;
+    const answered = new Set();
+    let last = null;
+
+    while (Date.now() < deadline) {
+      await sleep(this.client.pollIntervalMs);
+      last = await this.client.send(
+        this.client.buildCommand({
+          method: "getPaymentTransactionStatus",
+          targetType: "paymentGatewayConverge",
+          requestId: newRequestId(`${label}-status`),
+          parameters: { paymentGatewayId, chanId }
+        })
+      );
+      if (isCommandCompleted(last)) return last;
+
+      const block = commandBlock(last);
+      const required = Array.isArray(block?.requiredInformation)
+        ? block.requiredInformation
+        : [];
+      if (required.length === 0) {
+        this.pendingInput = null;
+        continue;
+      }
+
+      this.pendingInput = {
+        chanId,
+        label,
+        requiredInformation: required,
+        emvApplicationSelectionList: block.emvApplicationSelectionList || null,
+        since: this.pendingInput?.since || new Date().toISOString()
+      };
+
+      if (
+        required.includes("EmvApplicationSelectionRequired") &&
+        !answered.has("EmvApplicationIdSelected")
+      ) {
+        const app = pickEmvApplication(block.emvApplicationSelectionList);
+        if (app?.aid) {
+          answered.add("EmvApplicationIdSelected");
+          this.pendingInput.autoSelectedApplication = app;
+          await this.continueTransaction(
+            { EmvApplicationIdSelected: app.aid },
+            { paymentGatewayId, chanId }
+          );
+        }
+      }
+    }
+
+    try {
+      await this.client.send(
+        this.client.buildCommand({
+          method: "cancelPaymentTransaction",
+          targetType: "paymentGatewayConverge",
+          requestId: newRequestId(`${label}-timeout-cancel`),
+          parameters: { paymentGatewayId, chanId }
+        })
+      );
+    } catch {
+      /* the timeout error below is the useful one */
+    }
+    const err = new Error(`${label} did not finish within ${timeoutMs} ms`);
+    err.code = "CWS_TIMEOUT";
+    err.hint = this.pendingInput
+      ? `CWS was waiting for: ${this.pendingInput.requiredInformation.join(", ")}`
+      : "The reader did not finish in time. A cancel was sent.";
+    err.cwsResponse = last;
+    throw err;
+  }
+
+  async continueTransaction(fields, { paymentGatewayId, chanId } = {}) {
+    const targetChan = chanId || this.activeChanId;
+    if (!targetChan) {
+      const err = new Error("No transaction is waiting for input");
+      err.code = "CWS_NOTHING_RUNNING";
+      throw err;
+    }
+    return this.client.send(
+      this.client.buildCommand({
+        method: "continuePaymentTransaction",
+        targetType: "paymentGatewayConverge",
+        requestId: newRequestId("continue"),
+        parameters: {
+          ...fields,
+          paymentGatewayId: paymentGatewayId || (await this.ensureGateway()),
+          chanId: targetChan
+        }
+      })
+    );
   }
 
   async runSale({ amount, currency = "USD", orderId }) {
+    if (this.activeChanId) throw this.busyError();
     const paymentGatewayId = await this.ensureGateway();
     await this.configureCardReaderIfNeeded();
 
-    const requestId = newRequestId("sale");
+    const invoiceNumber = orderId || newRequestId("sale");
     const parameters = {
       paymentGatewayId,
       transactionType: "SALE",
       tenderType: "CARD",
       baseTransactionAmount: hostMoney(amount, currency),
-      invoiceNumber: orderId || requestId,
+      invoiceNumber,
       // Required by Elavon / card brands for CSDK certification
       partialApprovalAllowed: "Y"
     };
 
-    const startResponse = await this.client.send(
-      this.client.buildCommand({
-        method: "startPaymentTransaction",
-        targetType: "paymentGatewayConverge",
-        requestId,
-        parameters
-      })
-    );
+    const { response, chanId } = await this.runGatewayTransaction({
+      label: "sale",
+      parameters
+    });
 
-    const chanId = this.extractChanId(startResponse);
-    let finalResponse = startResponse;
-
-    if (!isCommandCompleted(startResponse) && chanId) {
-      finalResponse = await this.client.pollPaymentStatus({
-        paymentGatewayId,
-        chanId,
-        requestId: newRequestId("sale-status")
-      });
-    } else if (!isCommandCompleted(startResponse)) {
-      finalResponse = await this.client.sendUntilComplete(
-        this.client.buildCommand({
-          method: "startPaymentTransaction",
-          targetType: "paymentGatewayConverge",
-          requestId,
-          parameters
-        })
-      );
-    }
-
-    const tx = normalizeTransactionResult(transactionDataFrom(finalResponse));
+    const tx = normalizeTransactionResult(transactionDataFrom(response));
     const payload = {
       success: tx.approved,
       status: tx.status,
@@ -399,48 +636,67 @@ export class CwsPaymentService {
       authorizedAmount: tx.authorizedAmount,
       currency,
       orderId: orderId || null,
+      cardBrand: tx.cardBrand,
+      cardType: tx.cardType,
+      last4: tx.last4,
       cardEntryType: tx.cardEntryType,
+      isFallback: tx.isFallback,
+      cvm: tx.cvm,
+      emvAid: tx.emvAid,
+      emvAppName: tx.emvAppName,
       signatureCaptured: tx.signatureCaptured,
       cardholderName: tx.cardholderName,
       chanId,
       paymentGatewayId,
       paxResult: tx.raw,
-      cws: finalResponse
+      cws: response
     };
 
     this.lastTransaction = payload;
-    this.activeChanId = null;
 
     if (!tx.approved) {
-      const err = new Error(tx.message || "Payment declined");
-      err.code = tx.status === "declined" ? "PAX_DECLINED" : "CWS_TRANSACTION_FAILED";
-      err.paxResult = tx.raw;
+      const err = transactionError(tx, "CWS_TRANSACTION_FAILED", "Payment declined");
       err.response = payload;
+      this.recordResult("SALE", tx, { code: err.code, orderId: payload.orderId, amount: payload.amount });
       throw err;
     }
 
+    this.recordResult("SALE", tx, { orderId: payload.orderId, amount: payload.amount });
     return payload;
   }
 
   async cancelCurrent() {
-    const paymentGatewayId = await this.ensureGateway();
-    const parameters = { paymentGatewayId };
-    if (this.activeChanId) parameters.chanId = this.activeChanId;
+    const chanId = this.activeChanId;
+    if (!chanId) {
+      return {
+        success: true,
+        cancelled: false,
+        message: "No transaction is running on the reader"
+      };
+    }
 
-    const response = await this.client.sendUntilComplete(
+    const paymentGatewayId = await this.ensureGateway();
+    const response = await this.client.send(
       this.client.buildCommand({
         method: "cancelPaymentTransaction",
         targetType: "paymentGatewayConverge",
         requestId: newRequestId("cancel"),
-        parameters
+        parameters: { paymentGatewayId, chanId }
       })
     );
 
-    this.activeChanId = null;
-    return { success: true, cancelled: true, cws: response };
+    return {
+      success: true,
+      cancelled: true,
+      chanId,
+      message:
+        "Cancel sent. The running sale returns ECLTransactionCanceled when the reader stops.",
+      cws: response
+    };
   }
 
   async voidTransaction({ ref_num, amount, currency = "USD" }) {
+    if (this.activeChanId) throw this.busyError();
     const paymentGatewayId = await this.ensureGateway();
     const parameters = {
       paymentGatewayId,
@@ -448,98 +704,128 @@ export class CwsPaymentService {
       tenderType: "CARD",
       originalTransId: ref_num
     };
-    if (amount != null) parameters.baseTransactionAmount = hostMoney(amount, currency);
-
-    const requestId = newRequestId("void");
-    const startResponse = await this.client.send(
-      this.client.buildCommand({
-        method: "startPaymentTransaction",
-        targetType: "paymentGatewayConverge",
-        requestId,
-        parameters
-      })
-    );
-
-    const chanId = this.extractChanId(startResponse);
-    let finalResponse = startResponse;
-    if (!isCommandCompleted(startResponse) && chanId) {
-      finalResponse = await this.client.pollPaymentStatus({
-        paymentGatewayId,
-        chanId,
-        requestId: newRequestId("void-status")
-      });
+    if (amount != null && amount !== "") {
+      parameters.baseTransactionAmount = hostMoney(amount, currency);
     }
 
-    const tx = normalizeTransactionResult(transactionDataFrom(finalResponse));
+    const { response, chanId } = await this.runGatewayTransaction({
+      label: "void",
+      parameters
+    });
+
+    const tx = normalizeTransactionResult(transactionDataFrom(response));
     if (!tx.approved) {
-      const err = new Error(tx.message || "Void failed");
-      err.code = "CWS_VOID_FAILED";
-      err.paxResult = tx.raw;
+      const err = transactionError(tx, "CWS_VOID_FAILED", "Void failed");
+      this.recordResult("VOID", tx, { code: err.code, originalTransId: ref_num });
       throw err;
     }
-    return { success: true, ...tx, cws: finalResponse };
+    this.recordResult("VOID", tx, { originalTransId: ref_num });
+    return { success: true, ...tx, originalTransId: ref_num, chanId, cws: response };
   }
 
-  async refundTransaction({ amount, ref_num, currency = "USD" }) {
+  /**
+   * With ref_num: LINKED_REFUND of a settled sale (no card needed).
+   * Without ref_num: STANDALONE_REFUND, the reader prompts for a card.
+   */
+  async refundTransaction({ amount, ref_num, currency = "USD", cardType, method }) {
+    if (this.activeChanId) throw this.busyError();
     const paymentGatewayId = await this.ensureGateway();
+    const parameters = {
+      paymentGatewayId,
+      tenderType: "CARD",
+      baseTransactionAmount: hostMoney(amount, currency)
+    };
 
+    let cwsMethod = "startPaymentTransaction";
+    let kind;
     if (ref_num) {
-      const response = await this.client.sendUntilComplete(
-        this.client.buildCommand({
-          method: "linkedRefund",
-          targetType: "paymentGatewayConverge",
-          requestId: newRequestId("linked-refund"),
-          parameters: {
-            paymentGatewayId,
-            tenderType: "CARD",
-            originalTransId: ref_num,
-            baseTransactionAmount: hostMoney(amount, currency)
-          }
-        })
-      );
-      const tx = normalizeTransactionResult(transactionDataFrom(response));
-      if (!tx.approved) {
-        const err = new Error(tx.message || "Refund failed");
-        err.code = "CWS_REFUND_FAILED";
-        err.paxResult = tx.raw;
-        throw err;
+      kind = "LINKED_REFUND";
+      parameters.originalTransId = ref_num;
+      // Elavon's linked-refund example requires cardType. CREDIT is the B2 default.
+      parameters.cardType = String(cardType || "CREDIT").toUpperCase();
+      const linkedMethod =
+        method || process.env.CWS_LINKED_REFUND_METHOD || "startPaymentTransaction";
+      if (linkedMethod === "linkedRefund") {
+        cwsMethod = "linkedRefund";
+      } else {
+        parameters.transactionType = "LINKED_REFUND";
       }
-      return { success: true, ...tx, cws: response };
+    } else {
+      kind = "STANDALONE_REFUND";
+      parameters.transactionType = "STANDALONE_REFUND";
     }
 
-    const requestId = newRequestId("refund");
-    const startResponse = await this.client.send(
-      this.client.buildCommand({
-        method: "startPaymentTransaction",
-        targetType: "paymentGatewayConverge",
-        requestId,
-        parameters: {
-          paymentGatewayId,
-          transactionType: "REFUND",
-          tenderType: "CARD",
-          baseTransactionAmount: hostMoney(amount, currency)
-        }
-      })
-    );
+    const { response, chanId } = await this.runGatewayTransaction({
+      label: kind === "LINKED_REFUND" ? "linked-refund" : "standalone-refund",
+      method: cwsMethod,
+      parameters
+    });
 
-    const chanId = this.extractChanId(startResponse);
-    let finalResponse = startResponse;
-    if (!isCommandCompleted(startResponse) && chanId) {
-      finalResponse = await this.client.pollPaymentStatus({
-        paymentGatewayId,
-        chanId,
-        requestId: newRequestId("refund-status")
-      });
-    }
-
-    const tx = normalizeTransactionResult(transactionDataFrom(finalResponse));
+    const tx = normalizeTransactionResult(transactionDataFrom(response));
+    const extra = { originalTransId: ref_num || null, amount: Number(amount), cwsMethod };
     if (!tx.approved) {
-      const err = new Error(tx.message || "Refund failed");
-      err.code = "CWS_REFUND_FAILED";
-      err.paxResult = tx.raw;
+      const err = transactionError(tx, "CWS_REFUND_FAILED", "Refund failed");
+      this.recordResult(kind, tx, { ...extra, code: err.code });
       throw err;
     }
-    return { success: true, ...tx, cws: finalResponse };
+    this.recordResult(kind, tx, extra);
+    return {
+      success: true,
+      refundType: kind,
+      ...tx,
+      originalTransId: ref_num || null,
+      chanId,
+      cws: response
+    };
+  }
+
+  async searchTransactions({ last4, beginDate, endDate, transId, utcDate }) {
+    const paymentGatewayId = await this.ensureGateway();
+    const parameters = { paymentGatewayId };
+    if (last4) parameters.last4CC = String(last4);
+    if (beginDate) parameters.beginDate = String(beginDate);
+    if (endDate) parameters.endDate = String(endDate);
+    if (transId) parameters.transId = String(transId);
+    if (utcDate) parameters.utcDate = String(utcDate);
+
+    const response = await this.client.sendUntilComplete(
+      this.client.buildCommand({
+        method: "searchPaymentTransaction",
+        targetType: "paymentGatewayConverge",
+        requestId: newRequestId("search"),
+        parameters
+      }),
+      { timeoutMs: 60000 }
+    );
+    const results = commandBlock(response)?.transactionSearchResults || {};
+    const transactions = Array.isArray(results.transactions)
+      ? results.transactions.map(summarizeSearchTransaction)
+      : [];
+    return {
+      success: true,
+      count: transactions.length,
+      status: results.status || null,
+      messages: results.messages || [],
+      transactions
+    };
+  }
+
+  async resetReader() {
+    const requestId = newRequestId("reader-reset");
+    const response = await this.client.send(
+      this.client.buildCommand({
+        method: "startResetOnCardReader",
+        targetType: "cardReader",
+        requestId
+      })
+    );
+    if (isCommandCompleted(response)) return { success: true, cws: response };
+
+    const status = await this.client.pollCardReaderStatus({
+      requestId: newRequestId("reader-reset-status"),
+      chanId: chanIdFrom(response)
+    });
+    return { success: true, cws: status };
   }
 
   async getBridgeStatus() {
@@ -586,6 +872,9 @@ export class CwsPaymentService {
     return {
       success: true,
       status: this.activeChanId ? "busy" : "idle",
+      active_transaction: this.activeLabel,
+      active_chan_id: this.activeChanId,
+      pending_input: this.pendingInput,
       ready,
       bridge_online: true,
       sdk_integrated: true,

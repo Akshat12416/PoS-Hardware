@@ -5,3 +5,4 @@ config.json
 *.log
 hardware-agent.log
 tmp/
+b2meet.md
