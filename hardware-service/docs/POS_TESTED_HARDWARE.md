@@ -284,6 +284,8 @@ The code returns this kind of body after a completed sale. It was not seen on th
 
 Save the sale only when the HTTP status is `200`, `success` is `true`, and `approved` is `true`. Store `transactionId`. Any other result is not a paid sale. A decline comes back as `success: false`. Show that message and leave the sale unpaid.
 
+A partial approval is still a paid sale. `partial` is `true`, `authorizedAmount` is the amount the card paid, and `balanceDue` is what is still owed. Record `authorizedAmount` on the card tender and collect `balanceDue` another way. Do not record the full ticket as paid by the card.
+
 Cancel the sale currently on the reader:
 
 `POST /api/payment/cancel`

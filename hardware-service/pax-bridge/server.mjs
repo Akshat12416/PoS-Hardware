@@ -85,9 +85,9 @@ function mapError(err) {
 }
 
 async function warmGateway() {
-  if (!cws.vendorIdConfigured()) {
+  if (!cws.convergeConfigured()) {
     console.warn(
-      "[pax-bridge] CONVERGE_SSL_VENDOR_ID not set — gateway will open after Daniel provides vendor id"
+      "[pax-bridge] Converge merchant id, user id, or PIN is not set — gateway opens after those are set"
     );
     return;
   }

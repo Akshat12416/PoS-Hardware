@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { CwsClient } from "../pax-bridge/cwsClient.mjs";
-import { CwsPaymentService } from "../pax-bridge/cwsPayment.mjs";
+import { CwsPaymentService, ELAVON_VENDOR_ID } from "../pax-bridge/cwsPayment.mjs";
 
 const GATEWAY = "gw-test";
 
@@ -34,6 +34,64 @@ function makeService(responder) {
 function startCommands(sent) {
   return sent.filter((c) => c.method !== "getPaymentTransactionStatus");
 }
+
+test("openPaymentGateway always sends vendor id sc945069 and allows partial approval", async () => {
+  const { service, sent } = makeService(() => ({
+    data: {
+      paymentGatewayCommand: {
+        completed: true,
+        openPaymentGatewayData: {
+          result: "SUCCESS",
+          paymentGatewayId: "gw-opened"
+        }
+      }
+    }
+  }));
+  service.paymentGatewayId = null;
+  service.credentials = {
+    ...service.credentials,
+    vendorId: "",
+    merchantId: "0037291",
+    userId: "apiuser",
+    pin: "pin"
+  };
+
+  const opened = await service.openPaymentGateway();
+
+  assert.equal(opened.paymentGatewayId, "gw-opened");
+  assert.equal(sent[0].method, "openPaymentGateway");
+  assert.equal(sent[0].parameters.vendorId, ELAVON_VENDOR_ID);
+  assert.equal(sent[0].parameters.vendorId, "sc945069");
+  assert.equal(sent[0].parameters.partialApprovalAllowed, "true");
+  assert.equal(sent[0].parameters.isPartialApprovalAllowed, "true");
+});
+
+test("sale sends partialApprovalAllowed true and accepts a partial amount", async () => {
+  const { service, sent } = makeService((cmd) => {
+    if (cmd.method === "startPaymentTransaction") return pending("chan-partial");
+    return done("chan-partial", {
+      result: "PARTIALLY_APPROVED",
+      approved: "yes",
+      id: "SALE-PART",
+      authCode: "999",
+      amount: { value: 900, currencyCode: "USD" },
+      balanceDue: { value: 100, currencyCode: "USD" }
+    });
+  });
+
+  const sale = await service.runSale({ amount: 10, orderId: "ORDER-PART" });
+  const start = startCommands(sent).find((c) => c.method === "startPaymentTransaction");
+
+  assert.equal(start.parameters.partialApprovalAllowed, "true");
+  assert.equal(start.parameters.isPartialApprovalAllowed, "true");
+  assert.equal(sale.success, true);
+  assert.equal(sale.approved, true);
+  assert.equal(sale.partial, true);
+  assert.equal(sale.amount, 10);
+  assert.equal(sale.authorizedAmount, 9);
+  assert.equal(sale.balanceDue, 1);
+  assert.equal(sale.transactionId, "SALE-PART");
+});
 
 test("void sends one VOID start, then polls by chanId", async () => {
   const { service, sent } = makeService((cmd) => {

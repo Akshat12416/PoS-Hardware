@@ -7,7 +7,7 @@
   "registered": true,
   "approved": true,
   "created_at": "2026-01-23T07:41:46.614Z",
-  "last_boot_at": "2026-11-09T17:07:15.073Z",
+  "last_boot_at": "2026-12-11T10:57:09.855Z",
   "printer_name": "EPSON TM-T88V Receipt",
   "scale_serial_path": "COM3",
   "scale_baud_rate": 9600,

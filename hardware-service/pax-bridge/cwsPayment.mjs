@@ -37,6 +37,12 @@ function dollarsFromHostMoney(money) {
   return Number.isInteger(value) ? value / 100 : value;
 }
 
+/** Elavon vendor id. It does not change, and openPaymentGateway must always send it. */
+export const ELAVON_VENDOR_ID = "sc945069";
+
+/** CSDK accepts only these strings. "Y" is ignored and the host records false. */
+const PARTIAL_APPROVAL_ALLOWED = "true";
+
 function signatureWasCaptured(txData) {
   const bitmap = txData.signatureBitmap;
   if (!bitmap) return false;
@@ -52,7 +58,7 @@ function readConvergeCredentials() {
       "",
     userId: process.env.CONVERGE_SSL_USER_ID || "",
     pin: process.env.CONVERGE_SSL_PIN || "",
-    vendorId: process.env.CONVERGE_SSL_VENDOR_ID || "",
+    vendorId: ELAVON_VENDOR_ID,
     app: process.env.CWS_GATEWAY_APP || "VMM",
     email: process.env.CWS_GATEWAY_EMAIL || "",
     vendorAppName: process.env.CWS_VENDOR_APP_NAME || "Southwest",
@@ -89,19 +95,31 @@ function normalizeTransactionResult(txData) {
   }
 
   const result = String(txData.result || txData.status || "").toUpperCase();
-  const approved = result === "APPROVED" || result === "SUCCESS";
+  const balanceDue = dollarsFromHostMoney(txData.balanceDue);
+  const fullApproval = result === "APPROVED" || result === "SUCCESS";
+  const partial =
+    result === "PARTIALLY_APPROVED" ||
+    result === "PARTIAL_APPROVAL" ||
+    (fullApproval && balanceDue != null && balanceDue > 0);
+  const approved = fullApproval || partial;
   const errors = Array.isArray(txData.errors) ? txData.errors.filter(Boolean) : [];
+  const authorizedAmount = dollarsFromHostMoney(
+    txData.amountAuthorized || txData.amount || txData.transAmount
+  );
 
   return {
     status: result.toLowerCase() || "unknown",
     approved,
-    message:
-      (!approved && errors.length ? errors.join("; ") : null) ||
-      txData.responseMessage ||
-      txData.resultMessage ||
-      txData.result ||
-      txData.message ||
-      result,
+    partial,
+    balanceDue,
+    message: partial
+      ? `Partial approval. Card charged ${authorizedAmount}. Balance due ${balanceDue ?? "unknown"}. Collect the rest another way.`
+      : (!approved && errors.length ? errors.join("; ") : null) ||
+        txData.responseMessage ||
+        txData.resultMessage ||
+        txData.result ||
+        txData.message ||
+        result,
     errors,
     transactionId:
       txData.transactionId ||
@@ -112,9 +130,7 @@ function normalizeTransactionResult(txData) {
       null,
     authCode: txData.authCode || txData.authorizationCode || null,
     amount: txData.amount || txData.transAmount || null,
-    authorizedAmount: dollarsFromHostMoney(
-      txData.amountAuthorized || txData.amount || txData.transAmount
-    ),
+    authorizedAmount,
     cardBrand: txData.cardBrand || txData.cardScheme || txData.cardType || null,
     cardType: txData.cardType || null,
     last4: txData.maskedPan || txData.last4 || null,
@@ -266,7 +282,7 @@ export class CwsPaymentService {
   }
 
   vendorIdConfigured() {
-    return Boolean(String(this.credentials.vendorId || "").trim());
+    return Boolean(ELAVON_VENDOR_ID);
   }
 
   convergeConfigured() {
@@ -316,19 +332,10 @@ export class CwsPaymentService {
       throw err;
     }
 
-    if (!this.vendorIdConfigured()) {
-      const err = new Error(
-        "CONVERGE_SSL_VENDOR_ID is not set — required for CWS openPaymentGateway"
-      );
-      err.code = "CWS_VENDOR_ID_REQUIRED";
-      throw err;
-    }
-
     const {
       merchantId,
       userId,
       pin,
-      vendorId,
       app,
       email,
       vendorAppName,
@@ -340,11 +347,12 @@ export class CwsPaymentService {
       merchantId,
       userId,
       pin,
-      vendorId,
+      vendorId: ELAVON_VENDOR_ID,
       vendorAppName,
       vendorAppVersion,
       paymentGatewayEnvironment,
-      partialApprovalAllowed: true
+      partialApprovalAllowed: PARTIAL_APPROVAL_ALLOWED,
+      isPartialApprovalAllowed: PARTIAL_APPROVAL_ALLOWED
     };
     if (email) parameters.email = email;
     const response = await this.client.sendUntilComplete(
@@ -559,6 +567,20 @@ export class CwsPaymentService {
           );
         }
       }
+
+      if (
+        required.some((item) => /partial/i.test(String(item))) &&
+        !answered.has("partialApprovalAllowed")
+      ) {
+        answered.add("partialApprovalAllowed");
+        await this.continueTransaction(
+          {
+            partialApprovalAllowed: PARTIAL_APPROVAL_ALLOWED,
+            isPartialApprovalAllowed: PARTIAL_APPROVAL_ALLOWED
+          },
+          { paymentGatewayId, chanId }
+        );
+      }
     }
 
     try {
@@ -615,8 +637,8 @@ export class CwsPaymentService {
       tenderType: "CARD",
       baseTransactionAmount: hostMoney(amount, currency),
       invoiceNumber,
-      // Required by Elavon / card brands for CSDK certification
-      partialApprovalAllowed: "Y"
+      partialApprovalAllowed: PARTIAL_APPROVAL_ALLOWED,
+      isPartialApprovalAllowed: PARTIAL_APPROVAL_ALLOWED
     };
 
     const { response, chanId } = await this.runGatewayTransaction({
@@ -634,6 +656,8 @@ export class CwsPaymentService {
       authCode: tx.authCode,
       amount: Number(amount),
       authorizedAmount: tx.authorizedAmount,
+      partial: Boolean(tx.partial),
+      balanceDue: tx.balanceDue ?? null,
       currency,
       orderId: orderId || null,
       cardBrand: tx.cardBrand,
@@ -857,9 +881,9 @@ export class CwsPaymentService {
     let message;
     if (!cwsReachable) {
       message = `CWS unreachable (${cwsError || "ping failed"}). Install Commerce Web Services and confirm https://localhost:9790`;
-    } else if (!this.vendorIdConfigured() || !this.convergeConfigured()) {
+    } else if (!this.convergeConfigured()) {
       message =
-        "Set CONVERGE_SSL_MERCHANT_ID, CONVERGE_SSL_USER_ID, CONVERGE_SSL_PIN, and CONVERGE_SSL_VENDOR_ID, then restart the bridge";
+        "Set CONVERGE_SSL_MERCHANT_ID, CONVERGE_SSL_USER_ID, and CONVERGE_SSL_PIN, then restart the bridge";
     } else if (!readerDetected) {
       message =
         "CWS is up but no card reader is detected. Connect the Ingenico USB terminal and Refresh Devices in ConvergeConnect";
