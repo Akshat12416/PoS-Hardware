@@ -4,6 +4,8 @@ Local Windows agent plus optional cloud proxy so the Southwest Farmers POS can p
 
 Local tests talk to `http://127.0.0.1:3001`. They do not need ngrok, Render, or Postgres.
 
+On CYGNUS-POS the scanner, Magellan scale, Epson receipt printer, and cash drawer are proven. A $1.00 Ingenico sale was approved on 11 December 2026. Cancel, void, and refund have not been run on that register. Details are in [docs/POS_TESTED_HARDWARE.md](docs/POS_TESTED_HARDWARE.md).
+
 ## Start on a register
 
 ## Software demo (no hardware)

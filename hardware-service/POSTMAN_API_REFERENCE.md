@@ -73,3 +73,5 @@ Hosted browser checkout (`/api/converge-hpp/*`) is cloud-only and does not use t
 ## Payment naming
 
 Live terminal: **Ingenico Lane/3600 via CWS**. Collection names may still say `pax_*` for env compatibility. Do not send A00/T00 PAX A35 frames.
+
+The bridge hardcodes vendor id `sc945069` on `openPaymentGateway` and sends `partialApprovalAllowed: true` on each sale. A $1.00 sale was approved on CYGNUS-POS on 11 December 2026. Cancel, void, and refund were not run there.

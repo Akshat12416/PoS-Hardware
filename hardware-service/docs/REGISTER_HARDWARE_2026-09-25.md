@@ -1,6 +1,8 @@
 # CYGNUS-POS hardware record — 25 September 2026
 
-This is the record of the live register test. Use these settings for the devices that passed. Do not treat the cash drawer or the card sale as finished. Those two were not proven.
+This file is the record of 25 September 2026 only. Scanner, scale, and receipt printer passed that day. The cash drawer did not, and no card sale was run.
+
+Later tests are in [POS_TESTED_HARDWARE.md](POS_TESTED_HARDWARE.md). The drawer opened on 9 October 2026 through `EPSON RAW`. A $1.00 card sale was approved on 11 December 2026. Cancel, void, and refund are still not proven on the register.
 
 Register folder:
 
@@ -207,7 +209,7 @@ Do not mark the drawer as working. The next attempt has to make raw bytes actual
 
 The card machine is the **Ingenico Lane 3600**. The helper program is still named `pax-bridge`. That name is old. It is not a PAX sale.
 
-Earlier in the day, `http://127.0.0.1:7001/health` showed Elavon CWS was reachable and the reader was detected. A `$1` sale was not run. `.env` did not contain `CONVERGE_SSL_VENDOR_ID`, or the merchant id, user id, and PIN. The bridge prints `CONVERGE_SSL_VENDOR_ID not set` until all four are filled. Restart only the bridge after editing `.env`. Do not commit `.env`.
+Earlier in the day, `http://127.0.0.1:7001/health` showed Elavon CWS was reachable and the reader was detected. A `$1` sale was not run. `.env` did not contain the merchant id, user id, or PIN. That day's bridge also looked for `CONVERGE_SSL_VENDOR_ID`. The current bridge hardcodes vendor id `sc945069` and does not read it from `.env`. Do not commit `.env`.
 
 `COM22` is only a virtual port created by the Ingenico. Card traffic goes through the bridge to CWS, not through `COM22`.
 
@@ -237,7 +239,7 @@ Window A is healthy when it shows all of these:
 - no `Opening COM4`
 - `Hardware agent running on http://127.0.0.1:3001`
 
-Card helper, only when the four Elavon values are present:
+Card helper, when the merchant id, user id, and PIN are in `.env`:
 
 ```powershell
 node pax-bridge\server.mjs

@@ -1,10 +1,10 @@
 # Register hardware for the POS
 
-Date of the live test: 25 September 2026, register CYGNUS-POS.
+Live tests on register CYGNUS-POS: scanner, scale, and receipt printer on 25 September 2026. Cash drawer on 9 October 2026. Card sale on 11 December 2026.
 
 The POS does not open the devices itself. A hardware agent on the register does. The cloud POS calls the cloud service below. That service forwards the call to the register.
 
-Scanner, scale, receipt printer, and cash drawer were proven on this register with demo mode off. The card machine is included so the POS can be built against it. A card sale was not completed. That section says **Not tested**.
+Scanner, scale, receipt printer, cash drawer, and a $1.00 card sale were proven on this register with demo mode off. Cancel, void, and refund were not run on the register.
 
 ## Base URL
 
@@ -42,11 +42,11 @@ Call this from the POS server. Do not call it from the browser page.
 | Epson receipt printer | `POST /api/cloud/printer/print` | Yes | Print the customer receipt. |
 | Cash drawer | `GET /api/cash-drawer/status` | Yes | Read whether a drawer mode is configured. Mode on this register is `printer`. |
 | Cash drawer | `POST /api/cash-drawer/open` | Yes | Open the drawer after a cash sale. The pulse must go to `EPSON RAW`, not the receipt queue. |
-| Ingenico Lane 3600 | `GET /api/payment/status` | No | Read whether the card reader is ready. |
-| Ingenico Lane 3600 | `POST /api/payment/initiate` | No | Send the amount and wait for the customer. |
-| Ingenico Lane 3600 | `POST /api/payment/cancel` | No | Stop the payment while the customer is still at the reader. |
-| Ingenico Lane 3600 | `POST /api/payment/void` | No | Void a sale that returned a transaction id. |
-| Ingenico Lane 3600 | `POST /api/payment/refund` | No | Refund an amount. |
+| Ingenico Lane 3600 | `GET /api/payment/status` | Yes | Read whether the card reader is ready. On 11 December 2026 the bridge was ready, idle, and the reader was detected. |
+| Ingenico Lane 3600 | `POST /api/payment/initiate` | Yes | Send the amount and wait for the customer. A $1.00 Visa chip sale was approved. |
+| Ingenico Lane 3600 | `POST /api/payment/cancel` | No | Stop the payment while the customer is still at the reader. Not run on this register. |
+| Ingenico Lane 3600 | `POST /api/payment/void` | No | Void a sale that returned a transaction id. Not run on this register. |
+| Ingenico Lane 3600 | `POST /api/payment/refund` | No | Refund an amount. Not run on this register. |
 
 The card reader is an Ingenico Lane 3600. The path is `/api/payment`. Do not send a different card-terminal protocol.
 
@@ -243,13 +243,26 @@ For a cash sale, call open after the sale is saved. If this call fails, keep the
 
 ## Card machine
 
-**Not tested.** The reader is an Ingenico Lane 3600 on USB. The payment gateway on the register did open. No card sale, cancel, void, or refund was completed, so there is no proven approval body from this register. Build these calls, and finish a sale only when the response matches the success rule below.
+A $1.00 sale was approved on 11 December 2026. The reader is an Ingenico Lane 3600 on USB. Merchant `0037291`. Test card B2-03, inserted, Visa credit, chip, signature, last 4 `0011`.
+
+The gateway open sent vendor id `sc945069`. That id is hardcoded in `openPaymentGateway`. It is not read from the register `.env`. The same open sent `partialApprovalAllowed` and `isPartialApprovalAllowed` as `true`. Gateway id `57906f4b-db89-4495-9949-23295bf032be`.
+
+The sale request was `SALE` with both partial-approval fields set to `true`. Invoice `B2-03-093702`. The card paid the full $1.00. This was not a sale where the bank approved less than the total.
+
+Approved result:
+
+- Transaction id `111226O67-A307C154-7DFE-491A-B59B-C291FC289B02`
+- Auth code `984959`
+- Brand `VISA`, card type `CREDIT`, entry `EMV_CONTACT`, CVM `SIGNATURE`
+- AID `A0000000031010`
+
+Cancel, void, and refund were not run on this register. Those calls exist and have unit tests. Do not treat them as proven here.
 
 Ready check:
 
 `GET /api/payment/status`
 
-Treat the reader as ready only when `success` is `true`, `ready` is `true`, `cws_reachable` is `true`, and `reader_detected` is `true`. `gateway_ready` means the payment gateway is already open. This shape was not re-checked as a full sale.
+Treat the reader as ready only when `success` is `true`, `ready` is `true`, `cws_reachable` is `true`, and `reader_detected` is `true`. `gateway_ready` means the payment gateway is already open. On 11 December 2026 that check was ready, idle, gateway open, and reader detected.
 
 Start a sale:
 
@@ -267,7 +280,7 @@ Start a sale:
 
 The customer is at the reader for this whole call. Wait up to **120 seconds**. A shorter client timeout will fail a sale that is still in progress.
 
-The code returns this kind of body after a completed sale. It was not seen on this register:
+The code returns this kind of body after a completed sale. The 11 December sale matched this shape: approved, with a transaction id and an auth code.
 
 ```json
 {
@@ -322,7 +335,7 @@ Refund:
 1. Keep polling `GET /api/scanner/last`. When `scan.at` changes, look up `scan.value` and add the item.
 2. For an item sold by weight, poll `GET /api/scale/weight` until `status` is `stable`, then use `weight` as the pounds.
 3. Cash: save the sale, then `POST /api/cash-drawer/open`. Keep the sale if the drawer call fails.
-4. Card: `POST /api/payment/initiate` and wait up to 120 seconds. Save the sale only when `approved` is `true`. This sale is not tested.
+4. Card: `POST /api/payment/initiate` and wait up to 120 seconds. Save the sale only when `approved` is `true`. A $1.00 approval was proven. If `partial` is `true`, record `authorizedAmount` and collect `balanceDue` another way.
 5. After the sale is saved, `POST /api/cloud/printer/print` with the sold lines and the total.
 6. If the print call fails, keep the sale and offer a reprint.
 

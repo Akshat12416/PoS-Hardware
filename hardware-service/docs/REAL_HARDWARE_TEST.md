@@ -1,6 +1,6 @@
 # Live hardware test on the CYGNUS-POS register
 
-The computer setup is already done. This file is the call script.
+The computer setup is already done. This file is the call script. Finished results are in [POS_TESTED_HARDWARE.md](POS_TESTED_HARDWARE.md). Scanner, scale, printer, drawer, and a $1.00 card sale have since passed. Cancel, void, and refund have not.
 
 You drive the PC. He only plugs, scans, weighs, and watches. After each step, paste the result into the chat. Do not paste `.env` or `agent_secret`.
 
@@ -11,7 +11,7 @@ You drive the PC. He only plugs, scans, weighs, and watches. After each step, pa
 - Demo mode is off
 - Hardware program is open: `http://127.0.0.1:3001/health` shows OK
 - Card helper is open: `http://127.0.0.1:7001/health` shows the Ingenico is seen
-- `.env` exists but the four Elavon passwords are still empty. The card test is last
+- `.env` needs the merchant id, user id, and PIN before a card test. The vendor id `sc945069` is hardcoded. The card test is last
 - PowerShell already has the login block loaded. If you close that window, paste this again before any device command:
 
 ```powershell
@@ -204,14 +204,13 @@ Ask him: "Did the drawer pop open?"
 
 ## 10. Test the card machine last
 
-Do this only if someone gives you the four Elavon values. Type them into `.env` on that PC. Do not paste them here.
+A $1.00 sale already passed on this register on 11 December 2026. Run this step again only for a new build. Do not paste the merchant login here.
 
-The four lines are:
+The card-reader vendor id is hardcoded as `sc945069`. Type these three lines into `.env` on that PC:
 
 - `CONVERGE_SSL_MERCHANT_ID`
 - `CONVERGE_SSL_USER_ID`
 - `CONVERGE_SSL_PIN`
-- `CONVERGE_SSL_VENDOR_ID`
 
 Save `.env`. Close only the **POS pax-bridge** window, then start it again:
 
@@ -235,7 +234,7 @@ Invoke-RestMethod http://127.0.0.1:3001/api/payment/initiate -Headers $Headers -
 
 **Why:** this is the only test that charges a card. Do not run it twice while the first one is still waiting.
 
-If nobody has the four values, skip this step. The other device tests still count.
+If the merchant id, user id, or PIN is missing, skip this step. The other device tests still count.
 
 ## If a step fails
 

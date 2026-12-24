@@ -9,7 +9,8 @@
  *   npm run start:pax-bridge
  *
  * Env (see .env.example):
- *   PAX_BRIDGE_PORT, CWS_BASE_URL, CONVERGE_SSL_*, CONVERGE_SSL_VENDOR_ID, PAX_TERMINAL_IP
+ *   PAX_BRIDGE_PORT, CWS_BASE_URL, CONVERGE_SSL_MERCHANT_ID, CONVERGE_SSL_USER_ID, CONVERGE_SSL_PIN, PAX_TERMINAL_IP
+ *   Card-reader vendor id is hardcoded as sc945069. CONVERGE_SSL_VENDOR_ID is not used here.
  */
 
 import http from "http";

@@ -11,11 +11,12 @@ Do not assume `COM5`. Confirm the cable before setting `cash_drawer_mode`.
 
 ## Config
 
-Printer kick (typical with Epson):
+Printer kick, proven on CYGNUS-POS on 9 October 2026. Receipts stay on `EPSON TM-T88V ReceiptE4`. The kick goes to `EPSON RAW`.
 
 ```json
 "cash_drawer_mode": "printer",
-"printer_name": "EPSON TM-T88V Receipt"
+"printer_name": "EPSON TM-T88V ReceiptE4",
+"cash_drawer_printer_name": "EPSON RAW"
 ```
 
 Direct serial:
@@ -26,7 +27,7 @@ Direct serial:
 "cash_drawer_baud_rate": 9600
 ```
 
-Leave `cash_drawer_mode` as `unconfigured` until this is confirmed. `POST /api/cash-drawer/open` will refuse to guess.
+Leave `cash_drawer_mode` as `unconfigured` on a new register until the cable is confirmed. `POST /api/cash-drawer/open` will refuse to guess. On CYGNUS-POS the mode is already `printer` and the drawer opened.
 
 ## Pass/fail
 

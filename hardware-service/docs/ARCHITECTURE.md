@@ -16,6 +16,7 @@ That is not implemented here.
 
 - Local device drivers and truthful diagnostics
 - `GET/POST /api/printer|scanner|scale|cash-drawer|payment`
+- Ingenico sale through CWS, with vendor id `sc945069` hardcoded and partial approval set to `true`
 - Optional cloud proxy that forwards to `{hardware_url}/api/...`
 
 ## This repo does not own

@@ -2,6 +2,8 @@
 
 Run on one Windows POS with internet available. Local agent tests do not need ngrok.
 
+CYGNUS-POS already passed scanner, scale, printer, drawer, and a $1.00 card sale. Results are in [POS_TESTED_HARDWARE.md](POS_TESTED_HARDWARE.md). Cancel, void, refund, the cloud path, and reboot recovery are still open.
+
 ## 0. Machine prep
 
 1. Install Node 18, Epson driver, Elavon CWS / ConvergeConnect.
