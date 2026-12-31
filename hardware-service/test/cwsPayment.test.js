@@ -93,6 +93,28 @@ test("sale sends partialApprovalAllowed true and accepts a partial amount", asyn
   assert.equal(sale.transactionId, "SALE-PART");
 });
 
+test("sale treats APPROVED with amountAuthorized below requested as partial even without balanceDue", async () => {
+  const { service } = makeService((cmd) => {
+    if (cmd.method === "startPaymentTransaction") return pending("chan-part-no-bal");
+    return done("chan-part-no-bal", {
+      result: "APPROVED",
+      id: "SALE-PART-2",
+      authCode: "777",
+      amountAuthorized: { value: 7, currencyCode: "USD" }
+    });
+  });
+
+  const sale = await service.runSale({ amount: 24.14, orderId: "RET-010" });
+
+  assert.equal(sale.success, true);
+  assert.equal(sale.approved, true);
+  assert.equal(sale.partial, true);
+  assert.equal(sale.amount, 24.14);
+  assert.equal(sale.authorizedAmount, 0.07);
+  assert.equal(sale.balanceDue, 24.07);
+  assert.equal(sale.transactionId, "SALE-PART-2");
+});
+
 test("void sends one VOID start, then polls by chanId", async () => {
   const { service, sent } = makeService((cmd) => {
     if (cmd.method === "startPaymentTransaction") return pending("chan-void");

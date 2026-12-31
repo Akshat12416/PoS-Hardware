@@ -1,9 +1,10 @@
-# Temporary helper for the B2 card session. Delete after card testing is finished.
+# Temporary helper for the Elavon certification card session. Delete after certification.
 # Load it once in each PowerShell window, from the hardware-service folder:
 #   Set-ExecutionPolicy -Scope Process Bypass -Force; . .\scripts\b2-meet.ps1
 
 $script:Bridge = "http://127.0.0.1:7001"
-$script:ResultsFile = Join-Path (Split-Path $PSScriptRoot -Parent) "tmp\b2-results.csv"
+$script:ResultsFile = Join-Path (Split-Path $PSScriptRoot -Parent) "tmp\cert-results.csv"
+if ($null -eq $global:B2Sales) { $global:B2Sales = @{} }
 
 function Invoke-B2Bridge {
   param([string]$Method, [string]$Path, $Body)
@@ -34,39 +35,70 @@ function Get-B2First {
   return $null
 }
 
+function Resolve-B2Parent {
+  param([string]$Id, [string]$ParentCase, [string]$Card)
+  if ($ParentCase -and $global:B2Sales.ContainsKey($ParentCase)) {
+    $p = $global:B2Sales[$ParentCase]
+    return [pscustomobject]@{
+      Id     = Get-B2First $Id $p.TransactionId
+      Amount = $p.Amount
+      Card   = Get-B2First $Card $p.Card
+      Case   = $ParentCase
+    }
+  }
+  return [pscustomobject]@{
+    Id     = Get-B2First $Id $global:B2LastSaleId
+    Amount = $global:B2LastSaleAmount
+    Card   = Get-B2First $Card $global:B2LastSaleCard
+    Case   = $global:B2LastSaleCase
+  }
+}
+
 function Write-B2Result {
-  param($Response, [string]$Test, [string]$Card, $Amount)
+  param($Response, [string]$Test, [string]$Card, $Amount, [string]$Case = "", [string]$ParentCase = "")
   $p = $Response.paxResult
   if ($null -eq $p -and $null -ne $Response.response) { $p = $Response.response.paxResult }
   if ($null -eq $p) { $p = [pscustomobject]@{} }
 
   $approved = [bool]$Response.success
+  $partial = [bool](Get-B2First $Response.partial $Response.response.partial $false)
+  $authorized = Get-B2First $Response.authorizedAmount $Response.response.authorizedAmount
+  $balanceDue = Get-B2First $Response.balanceDue $Response.response.balanceDue
+
   $row = [pscustomobject]@{
-    Time          = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
-    Test          = $Test
-    Card          = $Card
-    Result        = $(if ($approved) { "APPROVED" } else { "NOT APPROVED" })
-    Code          = $Response.code
-    Message       = $Response.message
-    Hint          = $Response.hint
-    TransactionId = Get-B2First $Response.transactionId $p.id
-    Auth          = Get-B2First $Response.authCode $p.authCode
-    Brand         = Get-B2First $Response.cardBrand $p.cardScheme
-    CardType      = Get-B2First $Response.cardType $p.cardType
-    Entry         = Get-B2First $Response.cardEntryType $p.cardEntryType
-    Fallback      = Get-B2First $Response.isFallback $p.isFallback
-    CVM           = Get-B2First $Response.cvm $p.iccCvmr
-    AID           = Get-B2First $Response.emvAid $p.iccAid
-    Last4         = Get-B2First $Response.last4 $p.maskedPan
-    Amount        = $Amount
+    Time             = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+    Case             = $Case
+    ParentCase       = $ParentCase
+    Test             = $Test
+    Card             = $Card
+    Result           = $(if ($approved -and $partial) { "PARTIAL APPROVED" } elseif ($approved) { "APPROVED" } else { "NOT APPROVED" })
+    Code             = $Response.code
+    Message          = $Response.message
+    Hint             = $Response.hint
+    RequestedAmount  = $Amount
+    AuthorizedAmount = $authorized
+    Partial          = $partial
+    BalanceDue       = $balanceDue
+    TransactionId    = Get-B2First $Response.transactionId $p.id
+    Auth             = Get-B2First $Response.authCode $p.authCode
+    Brand            = Get-B2First $Response.cardBrand $p.cardScheme
+    CardType         = Get-B2First $Response.cardType $p.cardType
+    Entry            = Get-B2First $Response.cardEntryType $p.cardEntryType
+    Fallback         = Get-B2First $Response.isFallback $p.isFallback
+    CVM              = Get-B2First $Response.cvm $p.iccCvmr
+    AID              = Get-B2First $Response.emvAid $p.iccAid
+    Last4            = Get-B2First $Response.last4 $p.maskedPan
   }
 
-  if ($approved) {
-    Write-Host "`n  $Test $Card : APPROVED" -ForegroundColor Green
+  $label = if ($Case) { "$Case $Test $Card" } else { "$Test $Card" }
+  if ($approved -and $partial) {
+    Write-Host "`n  $label : PARTIAL APPROVED (charged $authorized, balance due $balanceDue)" -ForegroundColor Yellow
+  } elseif ($approved) {
+    Write-Host "`n  $label : APPROVED" -ForegroundColor Green
   } else {
-    Write-Host "`n  $Test $Card : NOT APPROVED ($($row.Code))" -ForegroundColor Red
+    Write-Host "`n  $label : NOT APPROVED ($($row.Code))" -ForegroundColor Red
   }
-  $row | Format-List Result, Code, Message, Hint, TransactionId, Auth, Brand, CardType, Entry, Fallback, CVM, AID, Last4
+  $row | Format-List Case, ParentCase, Result, Code, Message, Hint, RequestedAmount, AuthorizedAmount, Partial, BalanceDue, TransactionId, Auth, Brand, CardType, Entry, Fallback, CVM, AID, Last4
 
   $dir = Split-Path $script:ResultsFile -Parent
   if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir | Out-Null }
@@ -101,50 +133,103 @@ function B2WaitIdle {
 }
 
 function B2Sale {
-  param([string]$Card = "TEST", [double]$Amount = 1.00)
-  $order = "$Card-" + (Get-Date -Format "HHmmss")
-  Write-Host "Sale `$$Amount for $Card (order $order). Customer can insert / tap / swipe now..." -ForegroundColor Cyan
+  param(
+    [string]$Card = "TEST",
+    [double]$Amount = 1.00,
+    [string]$Case = ""
+  )
+  $order = if ($Case) { $Case } else { "$Card-" + (Get-Date -Format "HHmmss") }
+  $amtText = "{0:N2}" -f $Amount
+  Write-Host "Sale `$$amtText for $Card (order $order). Customer can insert / tap / swipe now..." -ForegroundColor Cyan
   $r = Invoke-B2Bridge POST "/payment/initiate" @{ amount = $Amount; currency = "USD"; order_id = $order }
-  Write-B2Result $r "SALE" $Card $Amount
+  Write-B2Result $r "SALE" $Card $Amount $Case ""
   if ($r.success) {
     $global:B2LastSaleId = $r.transactionId
     $global:B2LastSaleCard = $Card
+    $global:B2LastSaleAmount = $Amount
+    $global:B2LastSaleCase = $Case
+    if ($Case) {
+      $global:B2Sales[$Case] = [pscustomobject]@{
+        TransactionId = $r.transactionId
+        Card          = $Card
+        Amount        = $Amount
+      }
+    }
   }
 }
 
 function B2Void {
-  param([string]$Id = $global:B2LastSaleId, [string]$Card = $global:B2LastSaleCard)
-  if (-not $Id) { Write-Host "No sale id. Run B2Sale first or pass -Id." -ForegroundColor Yellow; return }
+  param(
+    [string]$Id = "",
+    [string]$Card = "",
+    [string]$Case = "",
+    [string]$ParentCase = ""
+  )
+  $parent = Resolve-B2Parent -Id $Id -ParentCase $ParentCase -Card $Card
+  if (-not $parent.Id) { Write-Host "No sale id. Run B2Sale first, or pass -ParentCase or -Id." -ForegroundColor Yellow; return }
   B2WaitIdle
-  Write-Host "Void of $Id (he does not swipe) ..." -ForegroundColor Cyan
-  $r = Invoke-B2Bridge POST "/payment/void" @{ ref_num = $Id }
-  Write-B2Result $r "VOID" $Card $null
+  Write-Host "Void of $($parent.Id) (parent $($parent.Case), no card needed)..." -ForegroundColor Cyan
+  $r = Invoke-B2Bridge POST "/payment/void" @{ ref_num = $parent.Id }
+  Write-B2Result $r "VOID" $parent.Card $parent.Amount $Case $parent.Case
 }
 
 function B2Refund {
-  param([string]$Id = $global:B2LastSaleId, [double]$Amount = 1.00, [string]$CardType = "CREDIT", [string]$Card = $global:B2LastSaleCard)
-  if (-not $Id) { Write-Host "No sale id. Run B2Sale first or pass -Id." -ForegroundColor Yellow; return }
+  param(
+    [string]$Id = "",
+    [Nullable[double]]$Amount = $null,
+    [string]$CardType = "CREDIT",
+    [string]$Card = "",
+    [string]$Case = "",
+    [string]$ParentCase = ""
+  )
+  $parent = Resolve-B2Parent -Id $Id -ParentCase $ParentCase -Card $Card
+  if (-not $parent.Id) { Write-Host "No sale id. Run B2Sale first, or pass -ParentCase or -Id." -ForegroundColor Yellow; return }
+  $useAmount = if ($null -ne $Amount) { [double]$Amount } else { $parent.Amount }
+  if ($null -eq $useAmount -or $useAmount -le 0) {
+    Write-Host "No refund amount found. Pass -Amount explicitly (example: B2Refund -Amount 20.00)." -ForegroundColor Yellow
+    return
+  }
+  $amtText = "{0:N2}" -f $useAmount
   B2WaitIdle
-  Write-Host "Linked refund of `$$Amount on $Id (no card needed) ..." -ForegroundColor Cyan
-  $r = Invoke-B2Bridge POST "/payment/refund" @{ amount = $Amount; ref_num = $Id; card_type = $CardType }
-  Write-B2Result $r "LINKED REFUND" $Card $Amount
+  Write-Host "Linked refund of `$$amtText on $($parent.Id) (parent $($parent.Case), cardType $CardType, no card needed)..." -ForegroundColor Cyan
+  $r = Invoke-B2Bridge POST "/payment/refund" @{ amount = $useAmount; ref_num = $parent.Id; card_type = $CardType }
+  Write-B2Result $r "LINKED REFUND" $parent.Card $useAmount $Case $parent.Case
 }
 
 function B2RefundLegacy {
-  param([string]$Id = $global:B2LastSaleId, [double]$Amount = 1.00, [string]$Card = $global:B2LastSaleCard)
-  if (-not $Id) { Write-Host "No sale id. Run B2Sale first or pass -Id." -ForegroundColor Yellow; return }
+  param(
+    [string]$Id = "",
+    [Nullable[double]]$Amount = $null,
+    [string]$CardType = "CREDIT",
+    [string]$Card = "",
+    [string]$Case = "",
+    [string]$ParentCase = ""
+  )
+  $parent = Resolve-B2Parent -Id $Id -ParentCase $ParentCase -Card $Card
+  if (-not $parent.Id) { Write-Host "No sale id. Run B2Sale first, or pass -ParentCase or -Id." -ForegroundColor Yellow; return }
+  $useAmount = if ($null -ne $Amount) { [double]$Amount } else { $parent.Amount }
+  if ($null -eq $useAmount -or $useAmount -le 0) {
+    Write-Host "No refund amount found. Pass -Amount explicitly (example: B2RefundLegacy -Amount 20.00)." -ForegroundColor Yellow
+    return
+  }
+  $amtText = "{0:N2}" -f $useAmount
   B2WaitIdle
-  Write-Host "Legacy linkedRefund method of `$$Amount on $Id ..." -ForegroundColor Cyan
-  $r = Invoke-B2Bridge POST "/payment/refund" @{ amount = $Amount; ref_num = $Id; card_type = "CREDIT"; method = "linkedRefund" }
-  Write-B2Result $r "LINKED REFUND LEGACY" $Card $Amount
+  Write-Host "Legacy linkedRefund method of `$$amtText on $($parent.Id) (cardType $CardType)..." -ForegroundColor Cyan
+  $r = Invoke-B2Bridge POST "/payment/refund" @{ amount = $useAmount; ref_num = $parent.Id; card_type = $CardType; method = "linkedRefund" }
+  Write-B2Result $r "LINKED REFUND LEGACY" $parent.Card $useAmount $Case $parent.Case
 }
 
 function B2RefundCard {
-  param([string]$Card = "TEST", [double]$Amount = 1.00)
+  param(
+    [string]$Card = "TEST",
+    [Parameter(Mandatory = $true)][double]$Amount,
+    [string]$Case = ""
+  )
+  $amtText = "{0:N2}" -f $Amount
   B2WaitIdle
-  Write-Host "Card refund of `$$Amount. Customer: insert / tap / swipe $Card now..." -ForegroundColor Cyan
+  Write-Host "Card refund of `$$amtText. Customer: insert / tap / swipe $Card now..." -ForegroundColor Cyan
   $r = Invoke-B2Bridge POST "/payment/refund" @{ amount = $Amount }
-  Write-B2Result $r "CARD REFUND" $Card $Amount
+  Write-B2Result $r "CARD REFUND" $Card $Amount $Case ""
 }
 
 function B2Cancel {
@@ -186,7 +271,7 @@ function B2ResetReader {
 
 function B2Results {
   if (-not (Test-Path $script:ResultsFile)) { Write-Host "No results yet." ; return }
-  Import-Csv $script:ResultsFile | Format-Table Time, Test, Card, Result, Code, Entry, CVM, TransactionId -AutoSize
+  Import-Csv $script:ResultsFile | Format-Table Case, ParentCase, Test, Card, Result, RequestedAmount, AuthorizedAmount, Partial, BalanceDue, Auth, TransactionId, Code -AutoSize
   Write-Host "File: $script:ResultsFile"
 }
 
@@ -219,17 +304,17 @@ function B2AgentStatus {
 }
 
 Write-Host ""
-Write-Host "B2 helper loaded. Commands:" -ForegroundColor Green
-Write-Host "  B2Health                          check reader + gateway"
-Write-Host "  B2WaitIdle                        wait until the last sale is finished"
-Write-Host "  B2Sale -Card B2-03                `$1.00 sale, customer uses the card"
-Write-Host "  B2Void                            void the last approved sale"
-Write-Host "  B2Refund                          refund the last approved sale, no card"
-Write-Host "  B2RefundLegacy                    try Elavon's older linkedRefund method"
-Write-Host "  B2RefundCard -Card B2-03          refund to a card on the reader"
-Write-Host "  B2Cancel                          cancel the running sale (2nd window)"
-Write-Host "  B2Waiting / B2PickApp -Aid <aid>  see or answer a reader question"
-Write-Host "  B2Lookup -Last4 1118              find old sales on the host"
-Write-Host "  B2ResetReader                     put the reader back to idle"
-Write-Host "  B2Results / B2Log                 results so far / last CWS messages"
+Write-Host "Elavon cert helper loaded. Commands:" -ForegroundColor Green
+Write-Host "  B2Health                                      check reader + gateway"
+Write-Host "  B2WaitIdle                                    wait until the last sale is finished"
+Write-Host "  B2Sale -Case RET-001 -Card B2-03 -Amount 10   run a sale (customer uses card)"
+Write-Host "  B2Void -Case RET-006 -ParentCase RET-005      void a linked sale (no card)"
+Write-Host "  B2Refund -Case RET-008 -ParentCase RET-007    linked refund using parent amount"
+Write-Host "  B2RefundLegacy -Case RET-008 -ParentCase RET-007  try older linkedRefund method"
+Write-Host "  B2RefundCard -Card B2-06 -Amount 10           refund to a card on the reader"
+Write-Host "  B2Cancel                                      cancel the running sale (2nd window)"
+Write-Host "  B2Waiting / B2PickApp -Aid <aid>              see or answer a reader question"
+Write-Host "  B2Lookup -Last4 0011                          find old sales on the host"
+Write-Host "  B2ResetReader                                 put the reader back to idle"
+Write-Host "  B2Results / B2Log                             Excel-ready results / last CWS messages"
 Write-Host ""

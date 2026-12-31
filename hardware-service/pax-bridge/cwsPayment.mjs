@@ -85,7 +85,7 @@ function transactionDataFrom(response) {
   return commandBlock(response)?.paymentTransactionData || null;
 }
 
-function normalizeTransactionResult(txData) {
+function normalizeTransactionResult(txData, requestedAmount = null) {
   if (!txData) {
     return {
       status: "unknown",
@@ -95,17 +95,31 @@ function normalizeTransactionResult(txData) {
   }
 
   const result = String(txData.result || txData.status || "").toUpperCase();
-  const balanceDue = dollarsFromHostMoney(txData.balanceDue);
+  let balanceDue = dollarsFromHostMoney(txData.balanceDue);
   const fullApproval = result === "APPROVED" || result === "SUCCESS";
-  const partial =
-    result === "PARTIALLY_APPROVED" ||
-    result === "PARTIAL_APPROVAL" ||
-    (fullApproval && balanceDue != null && balanceDue > 0);
-  const approved = fullApproval || partial;
-  const errors = Array.isArray(txData.errors) ? txData.errors.filter(Boolean) : [];
   const authorizedAmount = dollarsFromHostMoney(
     txData.amountAuthorized || txData.amount || txData.transAmount
   );
+  const requested =
+    requestedAmount != null && Number.isFinite(Number(requestedAmount))
+      ? Number(Number(requestedAmount).toFixed(2))
+      : null;
+  const authorizedLessThanRequested =
+    fullApproval &&
+    requested != null &&
+    authorizedAmount != null &&
+    authorizedAmount > 0 &&
+    authorizedAmount + 0.005 < requested;
+  if ((balanceDue == null || balanceDue <= 0) && authorizedLessThanRequested) {
+    balanceDue = Number((requested - authorizedAmount).toFixed(2));
+  }
+  const partial =
+    result === "PARTIALLY_APPROVED" ||
+    result === "PARTIAL_APPROVAL" ||
+    (fullApproval && balanceDue != null && balanceDue > 0) ||
+    authorizedLessThanRequested;
+  const approved = fullApproval || partial;
+  const errors = Array.isArray(txData.errors) ? txData.errors.filter(Boolean) : [];
 
   return {
     status: result.toLowerCase() || "unknown",
@@ -646,7 +660,7 @@ export class CwsPaymentService {
       parameters
     });
 
-    const tx = normalizeTransactionResult(transactionDataFrom(response));
+    const tx = normalizeTransactionResult(transactionDataFrom(response), amount);
     const payload = {
       success: tx.approved,
       status: tx.status,
@@ -681,11 +695,24 @@ export class CwsPaymentService {
     if (!tx.approved) {
       const err = transactionError(tx, "CWS_TRANSACTION_FAILED", "Payment declined");
       err.response = payload;
-      this.recordResult("SALE", tx, { code: err.code, orderId: payload.orderId, amount: payload.amount });
+      this.recordResult("SALE", tx, {
+        code: err.code,
+        orderId: payload.orderId,
+        amount: payload.amount,
+        authorizedAmount: payload.authorizedAmount,
+        partial: payload.partial,
+        balanceDue: payload.balanceDue
+      });
       throw err;
     }
 
-    this.recordResult("SALE", tx, { orderId: payload.orderId, amount: payload.amount });
+    this.recordResult("SALE", tx, {
+      orderId: payload.orderId,
+      amount: payload.amount,
+      authorizedAmount: payload.authorizedAmount,
+      partial: payload.partial,
+      balanceDue: payload.balanceDue
+    });
     return payload;
   }
 
